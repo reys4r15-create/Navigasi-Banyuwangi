@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kurir Banyuwangi - Rute Multi Tujuan</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --bg:#0b1220; --card:#131c2e; --line:#26324a; --txt:#e6edf7; --mut:#8fa0bd; --a:#2dd4bf; --b:#fb923c; --p:#a78bfa; }
+  * { box-sizing: border-box; }
+  body { margin:0; height:100vh; font:14px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--txt); position:relative; }
+  #map { position:absolute; inset:0; background:#0b1220; }
+  #panel { position:absolute; z-index:1000; top:14px; left:14px; bottom:14px; width:350px; display:flex; flex-direction:column; gap:10px;
+           background:rgba(19,28,46,.92); backdrop-filter:blur(8px); border:1px solid var(--line); border-radius:16px; padding:16px; overflow-y:auto; }
+  h1 { margin:0; font-size:20px; letter-spacing:.2px; } h1 span { color:var(--a); }
+  p { margin:0; color:var(--mut); }
+  #info { background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:10px; }
+  .chip { display:inline-block; padding:2px 8px; border-radius:999px; margin:2px 3px 2px 0; font-size:12px; border:1px solid var(--line); }
+  .chip.s { background:var(--p); color:#101426; border-color:var(--p); font-weight:600; } .chip.d { background:var(--b); color:#201004; border-color:var(--b); font-weight:600; }
+  .btns { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  button { padding:9px 10px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--txt); cursor:pointer; font-weight:600; }
+  button:hover { border-color:var(--a); } button.a { background:var(--a); color:#06231f; border-color:var(--a); } button.b { background:var(--b); color:#201004; border-color:var(--b); }
+  button.w { grid-column:span 2; } label { color:var(--mut); font-size:13px; display:flex; gap:6px; align-items:center; }
+  h3 { margin:8px 0 2px; font-size:15px; } h3.done::after { content:" \2714"; } .res { background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:10px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; } td,th { padding:4px; border-bottom:1px solid var(--line); text-align:left; } tr.ok td { color:var(--a); }
+  .walker { width:34px; height:34px; border-radius:50%; background:var(--c); display:grid; place-items:center; font-size:20px;
+            box-shadow:0 0 0 4px color-mix(in srgb, var(--c) 35%, transparent); animation:bob .45s ease-in-out infinite alternate; }
+  @keyframes bob { to { transform:translateY(-4px); } }
+  .num { background:none; border:none; box-shadow:none; color:#201004; font-weight:800; padding:0; } .num::before { display:none; }
+  .elabel { color:var(--mut); font-size:11px; background:rgba(11,18,32,.8); padding:0 4px; border-radius:6px; white-space:nowrap; width:auto !important; height:auto !important; }
+  .leaflet-container { font-family:inherit; }
+  .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.85) contrast(.9) saturate(.7); }
+  @media (max-width:700px){ #panel { width:auto; right:14px; top:auto; height:46vh; } }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h1>Kurir <span>Banyuwangi</span></h1>
+  <p>Klik titik di peta: <b>titik pertama = jemput</b>, lalu 1-5 titik antar. Kurir akan berjalan menyusuri rute.</p>
+  <div id="info"></div>
+  <div class="btns">
+    <button class="a" onclick="run('order')">Sesuai Urutan</button>
+    <button class="b" onclick="run('greedy')">Otomatis (Greedy)</button>
+    <button class="w" onclick="run('both')">Balapan: bandingkan keduanya</button>
+    <button onclick="replay()">Putar ulang</button>
+    <button onclick="undo()">Batalkan titik</button>
+    <button class="w" onclick="reset()">Ulang dari awal</button>
+  </div>
+  <label><input type="checkbox" id="lbl" onchange="toggleLabels(this.checked)"> Tampilkan jarak tiap ruas graph (km)</label>
+  <div id="out"></div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map = L.map('map', { zoomControl: false }).setView([-8.2192, 114.3691], 12);
+L.control.zoom({ position: 'bottomright' }).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap contributors', maxZoom: 19 }).addTo(map);
+const layers = L.layerGroup().addTo(map), edgeLabels = L.layerGroup();
+const out = document.getElementById('out'), info = document.getElementById('info');
+const NAMA = { order: 'Sesuai Urutan', greedy: 'Otomatis (Greedy)' }, COL = { order: '#2dd4bf', greedy: '#fb923c' };
+let nodes = [], markers = [], picks = [], lastRes = null, raf = null, walkers = [], finished = [];
+
+fetch('/api/graph').then(r => r.json()).then(g => {
+  nodes = g.nodes;
+  g.edges.forEach(([a, b, km, geom]) => {
+    L.polyline(geom, { color: '#4b5b7a', weight: 1.5, dashArray: '4 5' }).addTo(map).bindTooltip(km + ' km', { sticky: true });
+    L.marker(geom[Math.floor(geom.length / 2)], { interactive: false, icon: L.divIcon({ className: 'elabel', html: km })}).addTo(edgeLabels);
+  });
+  nodes.forEach((n, i) => {
+    const m = L.circleMarker([n.lat, n.lon], { radius: 8, color: '#e6edf7', weight: 2, fillColor: '#1b2740', fillOpacity: 1, bubblingMouseEvents: false }).addTo(map);
+    m.on('click', () => pick(i));
+    markers.push(m);
+  });
+  paint();
+});
+
+// Bantu cek koordinat: klik area kosong di peta untuk melihat lat, lon (salin ke data/nodes.json)
+map.on('click', e => L.popup().setLatLng(e.latlng).setContent('<b>' + e.latlng.lat.toFixed(5) + ', ' + e.latlng.lng.toFixed(5) + '</b>').openOn(map));
+function toggleLabels(on) { on ? edgeLabels.addTo(map) : map.removeLayer(edgeLabels); }
+function pick(i) { if (picks.includes(i) || picks.length >= 6) return; picks.push(i); paint(); }
+function undo() { picks.pop(); stopAnim(); layers.clearLayers(); out.innerHTML = ''; paint(); }
+function reset() { picks = []; stopAnim(); layers.clearLayers(); out.innerHTML = ''; lastRes = null; paint(); }
+
+function paint() {
+  markers.forEach((m, i) => {
+    const k = picks.indexOf(i);
+    m.setStyle({ fillColor: k === 0 ? '#a78bfa' : k > 0 ? '#fb923c' : '#1b2740' });
+    m.setRadius(k >= 0 ? 12 : 8);
+    m.unbindTooltip();
+    if (k > 0) m.bindTooltip(String(k), { permanent: true, direction: 'center', className: 'num' });
+    else m.bindTooltip(nodes[i].name);
+  });
+  info.innerHTML = picks.length
+    ? '<span class="chip s">Jemput</span>' + nodes[picks[0]].name + '<br>' + (picks.slice(1).map((p, k) => `<span class="chip d">${k + 1}</span>${nodes[p].name}`).join('<br>') || '<span style="color:var(--mut)">Pilih titik antar...</span>')
+    : '<span style="color:var(--mut)">Belum ada titik dipilih.</span>';
+}
+
+async function run(mode) {
+  if (picks.length < 2) { alert('Pilih 1 titik jemput dan minimal 1 titik antar.'); return; }
+  const r = await fetch('/api/route', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ start: picks[0], stops: picks.slice(1), mode }) });
+  const res = await r.json();
+  if (!r.ok) { alert(res.error); return; }
+  lastRes = res; show(res);
+}
+
+function show(res) {
+  stopAnim(); layers.clearLayers();
+  const bounds = [];
+  let html = '';
+  for (const k of ['order', 'greedy']) {
+    if (!res[k]) continue;
+    res[k].legs.forEach(l => { L.polyline(l.path, { color: COL[k], weight: 4, opacity: 0.3, dashArray: '2 8' }).addTo(layers); bounds.push(...l.path); });
+    html += `<div class="res"><h3 id="h-${k}" style="color:${COL[k]}">${NAMA[k]}: ${res[k].total} km</h3>
+      <p id="t-${k}"></p>
+      <table><tr><th>Ruas</th><th>Lewat</th><th>km</th></tr>
+      ${res[k].legs.map((l, i) => `<tr id="r-${k}-${i}"><td>${l.dari} &rarr; ${l.ke}</td><td>${l.lewat.join(', ') || '-'}</td><td>${l.km}</td></tr>`).join('')}
+      </table></div>`;
+  }
+  if (res.order && res.greedy) {
+    const d = Number((res.order.total - res.greedy.total).toFixed(2));
+    html += '<p><b>Hasil:</b> ' + (d > 0 ? 'Greedy lebih pendek ' + d + ' km' : d < 0 ? 'Sesuai urutan lebih pendek ' + (-d) + ' km' : 'Kedua rute sama panjang') + '</p>';
+  }
+  out.innerHTML = html;
+  map.fitBounds(bounds, { padding: [60, 60], paddingTopLeft: [400, 60] });
+  play(res);
+}
+
+function replay() { if (lastRes) show(lastRes); }
+function stopAnim() { cancelAnimationFrame(raf); walkers.forEach(w => w.mk.remove()); walkers = []; finished = []; }
+const walkerIcon = c => L.divIcon({ className: '', html: `<div class="walker" style="--c:${c}">&#128694;</div>`, iconSize: [34, 34], iconAnchor: [17, 17] });
+
+function play(res) {
+  walkers = ['order', 'greedy'].filter(k => res[k]).map(k => {
+    const pts = [], stopIdx = [];
+    res[k].legs.forEach((l, i) => { l.path.forEach((p, j) => { if (!(i > 0 && j === 0)) pts.push(p); }); stopIdx.push(pts.length - 1); });
+    const cum = [0];
+    for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + map.distance(pts[i - 1], pts[i]));
+    return { k, pts, cum, stopIdx, total: cum[cum.length - 1], reached: 0, fin: false,
+      done: L.polyline([pts[0]], { color: COL[k], weight: 7, opacity: 0.95 }).addTo(layers),
+      mk: L.marker(pts[0], { icon: walkerIcon(COL[k]), zIndexOffset: 1000, interactive: false }).addTo(map) };
+  });
+  const speed = Math.max(...walkers.map(w => w.total)) / 12000; // meter per ms: rute terpanjang ~12 detik
+  const t0 = performance.now();
+  function frame(now) {
+    const d = (now - t0) * speed;
+    let alive = false;
+    walkers.forEach(w => {
+      const dd = Math.min(d, w.total);
+      let i = 1;
+      while (i < w.cum.length - 1 && w.cum[i] < dd) i++;
+      const f = (dd - w.cum[i - 1]) / ((w.cum[i] - w.cum[i - 1]) || 1);
+      const a = w.pts[i - 1], b = w.pts[i], pos = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+      w.mk.setLatLng(pos);
+      w.done.setLatLngs([...w.pts.slice(0, i), pos]);
+      while (w.reached < w.stopIdx.length && dd >= w.cum[w.stopIdx[w.reached]]) {
+        document.getElementById(`r-${w.k}-${w.reached}`)?.classList.add('ok'); w.reached++;
+      }
+      if (dd < w.total) alive = true;
+      else if (!w.fin) {
+        w.fin = true; finished.push(w.k);
+        document.getElementById('h-' + w.k)?.classList.add('done');
+        if (walkers.length > 1) document.getElementById('t-' + w.k).textContent = finished.length === 1 ? 'Tiba lebih dulu' : 'Tiba kedua';
+      }
+    });
+    if (alive) raf = requestAnimationFrame(frame);
+  }
+  raf = requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
