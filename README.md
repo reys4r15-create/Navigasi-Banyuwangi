@@ -41,4 +41,4 @@ Buka http://127.0.0.1:5000
 
 ![Tampilan aplikasi navigasi multi tujuan Banyuwangi](screenshot.png)
 
-[Tonton video demo](demo/demo.mp4)
+[Tonton video demo](https://github.com/reys4r15-create/Navigasi-Banyuwangi/raw/main/demo.mp4)
